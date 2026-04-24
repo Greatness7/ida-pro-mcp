@@ -2,11 +2,13 @@
 
 import argparse
 import contextlib
+import importlib
 import os
 import sys
 
 from ..framework import test
 from ..rpc import MCP_SERVER, MCP_UNSAFE
+from ...database_registry import DatabaseRegistry
 
 try:
     from ida_pro_mcp import server
@@ -17,6 +19,34 @@ except ImportError:
         import server  # type: ignore
     finally:
         sys.path.remove(_parent)
+
+
+@test()
+def test_resource_uri_imports_when_package_dir_is_on_sys_path():
+    """resource_uri should import cleanly when server.py runs as a flat module."""
+    package_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+    saved_modules = {
+        name: module
+        for name, module in sys.modules.items()
+        if name == "database_registry" or name == "resource_uri"
+    }
+
+    for name in list(saved_modules):
+        sys.modules.pop(name, None)
+
+    sys.path.insert(0, package_root)
+    try:
+        imported = importlib.import_module("resource_uri")
+        assert (
+            imported.extract_idb_from_resource_uri("ida://sample.i64/idb/metadata")
+            == "sample.i64"
+        )
+    finally:
+        sys.path.remove(package_root)
+        for name in list(sys.modules):
+            if name == "database_registry" or name == "resource_uri":
+                sys.modules.pop(name, None)
+        sys.modules.update(saved_modules)
 
 
 class _FakeHttpResponse:
@@ -60,16 +90,18 @@ class _RecordingConnection:
 
 @contextlib.contextmanager
 def _saved_target():
-    """Preserve the currently selected IDA target across assertions."""
-    old_host = server.IDA_HOST
-    old_port = server.IDA_PORT
+    """Preserve proxy routing state across assertions."""
+    old_registry = server._proxy_registry
+    old_default_proxy_target = server._default_proxy_target
     old_session = getattr(server.mcp._transport_session_id, "data", None)
     old_exts = getattr(server.mcp._enabled_extensions, "data", set())
     try:
+        server._proxy_registry = DatabaseRegistry()
+        server._default_proxy_target = None
         yield
     finally:
-        server.IDA_HOST = old_host
-        server.IDA_PORT = old_port
+        server._proxy_registry = old_registry
+        server._default_proxy_target = old_default_proxy_target
         server.mcp._transport_session_id.data = old_session
         server.mcp._enabled_extensions.data = old_exts
 
@@ -78,13 +110,13 @@ def _saved_target():
 def test_tools_list_keeps_discovery_and_launch_tools_when_ida_unreachable():
     """tools/list should still expose local discovery/recovery tools when IDA is down."""
     with _saved_target():
-        server.IDA_HOST = "127.0.0.1"
-        server.IDA_PORT = 1  # unreachable
+        server._set_default_proxy_target("127.0.0.1", 1)
         req = {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}
         result = server.dispatch_proxy(req)
-        assert "result" in result, f"Expected successful tools/list response, got: {result}"
+        assert "result" in result, (
+            f"Expected successful tools/list response, got: {result}"
+        )
         tool_names = {tool["name"] for tool in result["result"].get("tools", [])}
-        assert "select_instance" in tool_names
         assert "list_instances" in tool_names
         assert "open_file" in tool_names
 
@@ -103,6 +135,7 @@ def test_server_proxy_to_instance_forwards_session_and_extensions():
             assert len(_RecordingConnection.calls) == 1
             call = _RecordingConnection.calls[0]
             assert call["path"] == "/mcp?ext=dbg"
+            assert call["headers"].get("X-MCP-Proxied") == "1"
             assert call["headers"].get("Mcp-Session-Id") == "session-456"
         finally:
             server.http.client.HTTPConnection = original_conn
@@ -114,8 +147,7 @@ def test_resolve_ida_rpc_preserves_ext_query_param():
     with _saved_target():
         args = argparse.Namespace(ida_rpc="http://10.0.0.1:9999/mcp?ext=dbg")
         server._resolve_ida_rpc(args)
-        assert server.IDA_HOST == "10.0.0.1"
-        assert server.IDA_PORT == 9999
+        assert server._get_default_proxy_target() == ("10.0.0.1", 9999)
         exts = getattr(server.mcp._enabled_extensions, "data", set())
         assert "dbg" in exts, f"Expected 'dbg' in enabled extensions, got: {exts}"
 
@@ -140,6 +172,87 @@ def test_resolve_ida_rpc_no_ext_leaves_extensions_empty():
         server._resolve_ida_rpc(args)
         exts = getattr(server.mcp._enabled_extensions, "data", set())
         assert len(exts) == 0, f"Expected no extensions, got: {exts}"
+
+
+@test()
+def test_dispatch_proxy_requires_idb_for_database_bound_tools():
+    """Proxy-routed database-bound tools should reject missing idb."""
+    with _saved_target():
+        req = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "decompile", "arguments": {"addr": "0x1000"}},
+        }
+        result = server.dispatch_proxy(req)
+        assert result["error"]["message"] == "missing_idb"
+
+
+@test()
+def test_dispatch_proxy_routes_by_idb():
+    """Proxy dispatch should resolve host and port strictly from idb."""
+    with _saved_target():
+        idb = server._register_proxy_target(
+            "127.0.0.1",
+            15555,
+            {"binary": "a.bin", "idb_path": "C:/ida/a.i64"},
+        )
+        original_proxy = server._proxy_to_instance
+        calls = []
+
+        def fake_proxy(host, port, payload):
+            calls.append((host, port, payload))
+            return {"jsonrpc": "2.0", "result": {}}
+
+        server._proxy_to_instance = fake_proxy
+        try:
+            req = {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "decompile",
+                    "arguments": {"idb": idb, "addr": "0x1000"},
+                },
+            }
+            result = server.dispatch_proxy(req)
+            assert result["result"] == {}
+            assert calls and calls[0][0:2] == ("127.0.0.1", 15555)
+            forwarded_request = calls[0][2]
+            assert forwarded_request["params"]["arguments"]["idb"] == idb
+        finally:
+            server._proxy_to_instance = original_proxy
+
+
+@test()
+def test_resource_read_routes_by_idb():
+    """Proxy resource reads should route strictly by the idb encoded in the URI."""
+    with _saved_target():
+        server._register_proxy_target(
+            "127.0.0.1",
+            15556,
+            {"binary": "a.bin", "idb_path": "C:/ida/a.i64"},
+        )
+        original_proxy = server._proxy_to_instance
+        calls = []
+
+        def fake_proxy(host, port, payload):
+            calls.append((host, port, payload))
+            return {"jsonrpc": "2.0", "result": {"contents": []}}
+
+        server._proxy_to_instance = fake_proxy
+        try:
+            req = {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "resources/read",
+                "params": {"uri": "ida://a.i64/idb/metadata"},
+            }
+            result = server.dispatch_proxy(req)
+            assert result["result"] == {"contents": []}
+            assert calls and calls[0][0:2] == ("127.0.0.1", 15556)
+        finally:
+            server._proxy_to_instance = original_proxy
 
 
 @test()
@@ -219,4 +332,6 @@ def test_safe_tools_unaffected_by_unsafe_removal():
         for name in MCP_UNSAFE:
             MCP_SERVER.tools.methods.pop(name, None)
         assert "decompile" not in MCP_UNSAFE, "decompile should not be unsafe"
-        assert "decompile" in MCP_SERVER.tools.methods, "decompile should survive removal"
+        assert "decompile" in MCP_SERVER.tools.methods, (
+            "decompile should survive removal"
+        )

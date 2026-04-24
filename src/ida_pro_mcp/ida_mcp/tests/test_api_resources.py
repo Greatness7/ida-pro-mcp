@@ -26,12 +26,13 @@ from ..sync import IDAError
 CRACKME_MAIN = "0x123e"
 CRACKME_CHECK_PW = "0x11a9"
 CRACKME_CALL_TO_CHECK_PW = "0x12d3"
+RESOURCE_IDB = "current.i64"
 
 
 @test(binary="crackme03.elf")
 def test_resource_idb_metadata():
     """idb_metadata_resource returns crackme metadata with valid hashes and addresses."""
-    result = idb_metadata_resource()
+    result = idb_metadata_resource(RESOURCE_IDB)
     assert_non_empty(result["path"])
     assert result["module"] == "crackme03.elf"
     assert_valid_address(result["base"])
@@ -43,7 +44,7 @@ def test_resource_idb_metadata():
 @test()
 def test_resource_idb_segments():
     """idb_segments_resource returns a non-empty segment list with sane ranges."""
-    result = idb_segments_resource()
+    result = idb_segments_resource(RESOURCE_IDB)
     assert_is_list(result, min_length=1)
     for segment in result:
         assert_non_empty(segment["name"])
@@ -56,7 +57,7 @@ def test_resource_idb_segments():
 @test(binary="crackme03.elf")
 def test_resource_idb_entrypoints_contains_known_symbols():
     """idb_entrypoints_resource exposes the known crackme entrypoints."""
-    result = idb_entrypoints_resource()
+    result = idb_entrypoints_resource(RESOURCE_IDB)
     assert_is_list(result, min_length=1)
     by_name = {entry["name"]: entry["addr"] for entry in result}
     assert by_name.get("main") == CRACKME_MAIN
@@ -67,7 +68,7 @@ def test_resource_idb_entrypoints_contains_known_symbols():
 def test_resource_cursor():
     """cursor_resource returns a structured cursor object or a runtime skip in unsupported mode."""
     try:
-        result = cursor_resource()
+        result = cursor_resource(RESOURCE_IDB)
     except IDAError as e:
         skip_test(str(e))
     assert_valid_address(result["addr"])
@@ -80,7 +81,7 @@ def test_resource_cursor():
 def test_resource_selection():
     """selection_resource returns either a selection range or an explicit null selection."""
     try:
-        result = selection_resource()
+        result = selection_resource(RESOURCE_IDB)
     except IDAError as e:
         skip_test(str(e))
     if "selection" in result:
@@ -94,7 +95,7 @@ def test_resource_selection():
 @test()
 def test_resource_types_non_empty():
     """types_resource returns at least one local type."""
-    result = types_resource()
+    result = types_resource(RESOURCE_IDB)
     assert_is_list(result, min_length=1)
     for item in result:
         assert item["ordinal"] > 0
@@ -105,7 +106,7 @@ def test_resource_types_non_empty():
 @test()
 def test_resource_structs_non_empty():
     """structs_resource returns at least one structure."""
-    result = structs_resource()
+    result = structs_resource(RESOURCE_IDB)
     assert_is_list(result, min_length=1)
     for item in result:
         assert_non_empty(item["name"])
@@ -116,13 +117,13 @@ def test_resource_structs_non_empty():
 @test()
 def test_resource_struct_name_known_struct():
     """struct_name_resource round-trips a real structure name returned by structs_resource."""
-    structs = structs_resource()
+    structs = structs_resource(RESOURCE_IDB)
     assert_is_list(structs, min_length=1)
 
     target = None
     result = None
     for item in structs[:100]:
-        candidate = struct_name_resource(item["name"])
+        candidate = struct_name_resource(RESOURCE_IDB, item["name"])
         if candidate.get("error") is None and candidate.get("members"):
             target = item
             result = candidate
@@ -144,14 +145,14 @@ def test_resource_struct_name_known_struct():
 @test()
 def test_resource_struct_name_not_found():
     """struct_name_resource reports a missing structure deterministically."""
-    result = struct_name_resource("NonExistentStruct12345")
+    result = struct_name_resource(RESOURCE_IDB, "NonExistentStruct12345")
     assert "Structure not found" in result["error"]
 
 
 @test(binary="crackme03.elf")
 def test_resource_import_name():
     """import_name_resource returns the known printf import."""
-    result = import_name_resource("printf@@GLIBC_2.2.5")
+    result = import_name_resource(RESOURCE_IDB, "printf@@GLIBC_2.2.5")
     assert result["addr"] == "0x4040"
     assert result["name"] == "printf@@GLIBC_2.2.5"
     assert result["module"] == ".dynsym"
@@ -160,7 +161,7 @@ def test_resource_import_name():
 @test(binary="crackme03.elf")
 def test_resource_export_name():
     """export_name_resource returns the known main export/entrypoint."""
-    result = export_name_resource("main")
+    result = export_name_resource(RESOURCE_IDB, "main")
     assert result["addr"] == CRACKME_MAIN
     assert result["name"] == "main"
     assert result["ordinal"] > 0
@@ -169,7 +170,7 @@ def test_resource_export_name():
 @test(binary="crackme03.elf")
 def test_resource_xrefs_from():
     """xrefs_from_resource returns the known outgoing references from the check_pw call site."""
-    result = xrefs_from_resource(CRACKME_CALL_TO_CHECK_PW)
+    result = xrefs_from_resource(RESOURCE_IDB, CRACKME_CALL_TO_CHECK_PW)
     assert_is_list(result, min_length=1)
     by_addr = {entry["addr"]: entry["type"] for entry in result}
     assert by_addr.get(CRACKME_CHECK_PW) == "code"

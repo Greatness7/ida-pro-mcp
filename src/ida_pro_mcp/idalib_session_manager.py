@@ -14,6 +14,13 @@ from datetime import datetime
 
 import idapro
 import ida_auto
+import idc
+
+from ida_pro_mcp.database_registry import (
+    DatabaseRegistry,
+    UnknownIdbError,
+    normalize_idb,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -22,6 +29,8 @@ logger = logging.getLogger(__name__)
 class IDASession:
     """Represents a single IDA database session"""
 
+    idb: str
+    idb_path: Path
     session_id: str
     input_path: Path
     created_at: datetime = field(default_factory=datetime.now)
@@ -32,6 +41,8 @@ class IDASession:
     def to_dict(self) -> dict:
         """Convert session to dictionary format"""
         return {
+            "idb": self.idb,
+            "idb_path": str(self.idb_path),
             "session_id": self.session_id,
             "input_path": str(self.input_path),
             "filename": self.input_path.name,
@@ -48,15 +59,79 @@ class IDASessionManager:
     Design:
     - `_sessions` stores all known session metadata.
     - `_active_session_id` tracks the database currently opened in the idalib process.
-    - `_context_bindings` maps MCP transport context IDs to session IDs.
     """
 
     def __init__(self):
         self._sessions: Dict[str, IDASession] = {}
         self._active_session_id: Optional[str] = None
-        self._context_bindings: Dict[str, str] = {}
+        self._registry = DatabaseRegistry()
         self._lock = threading.RLock()
+        self._request_lock = threading.Lock()
+        self._request_lock_wait_ms_total = 0.0
         logger.info("IDASessionManager initialized")
+
+    def open_database(
+        self,
+        input_path: Path | str,
+        run_auto_analysis: bool = True,
+        session_id: Optional[str] = None,
+    ) -> str:
+        input_path = Path(input_path)
+
+        if not input_path.exists():
+            raise FileNotFoundError(f"Input file not found: {input_path}")
+
+        with self._lock:
+            resolved_input_path = input_path.resolve()
+            for session in self._sessions.values():
+                if (
+                    session.input_path.resolve() == resolved_input_path
+                    or session.idb_path.resolve() == resolved_input_path
+                ):
+                    logger.info("Binary already open in database: %s", session.idb)
+                    session.last_accessed = datetime.now()
+                    return session.idb
+
+            if session_id is None:
+                session_id = str(uuid.uuid4())[:8]
+            elif session_id in self._sessions:
+                raise ValueError(f"Session already exists: {session_id}")
+
+            logger.info("Opening database: %s (session: %s)", input_path, session_id)
+            self._activate_database_path(str(input_path), run_auto_analysis)
+            idb_path = Path(idc.get_idb_path() or str(input_path))
+            idb = normalize_idb(idb_path)
+
+            registered_idb = self._registry.register_idalib(
+                session_id,
+                metadata={
+                    "idb": idb,
+                    "idb_path": str(idb_path),
+                    "input_path": str(input_path),
+                    "filename": input_path.name,
+                },
+            )
+            session = IDASession(
+                idb=registered_idb,
+                idb_path=idb_path,
+                session_id=session_id,
+                input_path=input_path,
+                is_analyzing=run_auto_analysis,
+            )
+            self._sessions[session_id] = session
+            self._active_session_id = session_id
+
+            if run_auto_analysis:
+                logger.debug(
+                    "Waiting for auto-analysis to complete (database: %s)",
+                    registered_idb,
+                )
+                ida_auto.auto_wait()
+                session.is_analyzing = False
+                logger.info("Auto-analysis completed (database: %s)", registered_idb)
+
+            logger.info("Database created: %s for %s", registered_idb, input_path.name)
+            return registered_idb
 
     def open_binary(
         self,
@@ -78,50 +153,13 @@ class IDASessionManager:
             FileNotFoundError: If the input file doesn't exist
             RuntimeError: If failed to open the database
         """
-        input_path = Path(input_path)
-
-        if not input_path.exists():
-            raise FileNotFoundError(f"Input file not found: {input_path}")
-
-        with self._lock:
-            # Check if this file is already tracked
-            for sid, session in self._sessions.items():
-                if session.input_path.resolve() == input_path.resolve():
-                    logger.info(f"Binary already open in session: {sid}")
-                    session.last_accessed = datetime.now()
-                    return sid
-
-            # Generate session ID
-            if session_id is None:
-                session_id = str(uuid.uuid4())[:8]
-            elif session_id in self._sessions:
-                raise ValueError(f"Session already exists: {session_id}")
-
-            # Open the database
-            logger.info(f"Opening database: {input_path} (session: {session_id})")
-            self._activate_database_path(str(input_path), run_auto_analysis)
-
-            # Create session object
-            session = IDASession(
-                session_id=session_id,
-                input_path=input_path,
-                is_analyzing=run_auto_analysis,
-            )
-
-            self._sessions[session_id] = session
-            self._active_session_id = session_id
-
-            # Wait for analysis if requested
-            if run_auto_analysis:
-                logger.debug(
-                    f"Waiting for auto-analysis to complete (session: {session_id})"
-                )
-                ida_auto.auto_wait()
-                session.is_analyzing = False
-                logger.info(f"Auto-analysis completed (session: {session_id})")
-
-            logger.info(f"Session created: {session_id} for {input_path.name}")
-            return session_id
+        idb = self.open_database(
+            input_path,
+            run_auto_analysis=run_auto_analysis,
+            session_id=session_id,
+        )
+        session = self.resolve_idb(idb)
+        return session.session_id
 
     def close_session(self, session_id: str) -> bool:
         """Close a specific session and its database
@@ -146,96 +184,40 @@ class IDASessionManager:
                 self._active_session_id = None
 
             # Remove session
+            self._registry.invalidate(session.idb)
             del self._sessions[session_id]
-            self._unbind_session_everywhere_locked(session_id)
             logger.info(f"Session closed: {session_id}")
             return True
 
-    def bind_context(
-        self, context_id: str, session_id: str, activate: bool = False
-    ) -> IDASession:
-        """Bind a transport context to a session.
+    def close_idb(self, idb: str) -> bool:
+        session = self.resolve_idb(idb)
+        return self.close_session(session.session_id)
 
-        Args:
-            context_id: Transport-specific context identifier.
-            session_id: IDA session ID to bind.
-            activate: Whether to activate the bound session immediately.
-
-        Returns:
-            The bound session object.
-        """
+    def resolve_idb(self, idb: str) -> IDASession:
         with self._lock:
-            if session_id not in self._sessions:
-                raise ValueError(f"Session not found: {session_id}")
-
-            self._context_bindings[context_id] = session_id
-            session = self._sessions[session_id]
-            session.last_accessed = datetime.now()
-            logger.info("Bound context %s -> session %s", context_id, session_id)
-
-            if activate:
-                self._activate_session_locked(session_id)
-            return session
-
-    def unbind_context(self, context_id: str) -> bool:
-        """Remove an existing context binding."""
-        with self._lock:
-            removed = self._context_bindings.pop(context_id, None)
-            if removed is None:
-                return False
-            logger.info("Unbound context %s from session %s", context_id, removed)
-            return True
-
-    def get_context_session_id(self, context_id: str) -> Optional[str]:
-        """Return the session ID bound to a context."""
-        with self._lock:
-            return self._context_bindings.get(context_id)
-
-    def get_context_session(self, context_id: str) -> Optional[IDASession]:
-        """Get the session object bound to a context."""
-        with self._lock:
-            session_id = self._context_bindings.get(context_id)
-            if session_id is None:
-                return None
-            return self._sessions.get(session_id)
-
-    def activate_context(self, context_id: str) -> IDASession:
-        """Activate the database bound to a context for the current request."""
-        with self._lock:
-            session_id = self._context_bindings.get(context_id)
-            if session_id is None:
-                raise RuntimeError(
-                    "No session bound for this context. "
-                    "Use idalib_switch(session_id) or idalib_open(...) first."
-                )
-            session = self._sessions.get(session_id)
+            entry = self._registry.resolve(idb)
+            if entry.kind != "idalib":
+                raise UnknownIdbError(idb)
+            session = self._sessions.get(entry.target)
             if session is None:
-                self._context_bindings.pop(context_id, None)
-                raise RuntimeError(
-                    f"Context binding is stale (missing session: {session_id}). "
-                    "Bind to a valid session again."
-                )
-
-            self._activate_session_locked(session_id)
+                self._registry.invalidate(idb)
+                raise UnknownIdbError(idb)
             session.last_accessed = datetime.now()
             return session
 
-    def list_sessions(self, context_id: Optional[str] = None) -> list[dict]:
-        """List all open sessions with binding and activation metadata."""
+    def activate_idb(self, idb: str) -> IDASession:
         with self._lock:
-            context_session_id = self._context_bindings.get(context_id, None)
-            binding_counts: Dict[str, int] = {}
-            for bound_session_id in self._context_bindings.values():
-                binding_counts[bound_session_id] = (
-                    binding_counts.get(bound_session_id, 0) + 1
-                )
+            session = self.resolve_idb(idb)
+            self._activate_session_locked(session.session_id)
+            session.last_accessed = datetime.now()
+            return session
 
+    def list_sessions(self) -> list[dict]:
+        with self._lock:
             return [
                 {
                     **session.to_dict(),
                     "is_active": session.session_id == self._active_session_id,
-                    "is_current_context": session.session_id == context_session_id,
-                    "bound_contexts": binding_counts.get(session.session_id, 0),
                 }
                 for session in self._sessions.values()
             ]
@@ -261,8 +243,9 @@ class IDASessionManager:
                 idapro.close_database()
                 self._active_session_id = None
 
+            for session in list(self._sessions.values()):
+                self._registry.invalidate(session.idb)
             self._sessions.clear()
-            self._context_bindings.clear()
             logger.info("All sessions closed")
 
     def _activate_session_locked(self, session_id: str) -> None:
@@ -283,15 +266,6 @@ class IDASessionManager:
 
         if idapro.open_database(input_path, run_auto_analysis=run_auto_analysis):
             raise RuntimeError(f"Failed to open database: {input_path}")
-
-    def _unbind_session_everywhere_locked(self, session_id: str) -> None:
-        stale_contexts = [
-            context_id
-            for context_id, bound_session_id in self._context_bindings.items()
-            if bound_session_id == session_id
-        ]
-        for context_id in stale_contexts:
-            del self._context_bindings[context_id]
 
 
 # Global session manager instance

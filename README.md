@@ -146,64 +146,52 @@ uv run idalib-mcp --host 127.0.0.1 --port 8745 path/to/executable
 
 _Note_: The `idalib` feature was contributed by [Willi Ballenthin](https://github.com/williballenthin).
 
-## Headless idalib Session Model
+## Headless idalib Database Model
 
-Use `--isolated-contexts` to enable strict per-transport isolation:
+Headless `idalib-mcp` uses the IDB file name (`idb`) as the database selector instead of transport-context binding.
 
-```sh
-uv run idalib-mcp --isolated-contexts --host 127.0.0.1 --port 8745 path/to/executable
-```
+Happy path:
 
-### Why use `--isolated-contexts`?
+1. Call `idalib_open(...)` or `idalib_list()`.
+2. Read the returned `idb` and `idb_path`.
+3. Pass that `idb` to every database-bound tool call.
 
-Use it when multiple agents connect to the same `idalib-mcp` server and you want deterministic context isolation:
+This keeps routing explicit and lets one client interleave requests across multiple open databases without switching global context first. Active databases must have unique IDB basenames.
 
-- Prevent one agent from changing another agent's active session accidentally.
-- Run concurrent analyses safely (for example agent A on binary X and agent B on binary Y).
-- Still allow intentional collaboration by binding multiple agents to the same open session ID.
-- Improve reproducibility because each agent's context binding is explicit.
+### Database tools
 
-When `--isolated-contexts` is enabled:
-
-- Each transport context has its own binding (`Mcp-Session-Id` for `/mcp`, `session` for `/sse`, `stdio:default` for stdio).
-- Unbound contexts fail fast for IDB-dependent tools/resources.
-- `idalib_switch(session_id)` and `idalib_open(...)` bind the caller context only.
-
-### Streamable HTTP behavior
-
-With `--isolated-contexts`, strict Streamable HTTP session semantics are enabled, including `Mcp-Session-Id` validation.
-
-### Context tools
-
-- `idalib_open(input_path, ...)`: Open binary and bind it to the active context policy.
-- `idalib_switch(session_id)`: Rebind the active context policy to an existing session.
-- `idalib_current()`: Return the session bound to the active context policy.
-- `idalib_unbind()`: Remove the active context binding.
-- `idalib_list()`: Includes `is_active`, `is_current_context`, and `bound_contexts`.
+- `idalib_open(input_path, ...)`: Open a binary and return its `idb` plus session metadata.
+- `idalib_list()`: List open databases with `idb`, `idb_path`, `session_id`, and active-state metadata.
+- `idalib_close(idb)`: Close one open database.
+- `idalib_save(idb, path="")`: Save one database.
+- `idalib_health(idb=None)`: Report readiness globally or for one database.
+- `idalib_warmup(idb, ...)`: Warm up one database's analysis state.
 
 
 ## MCP Resources
 
 **Resources** represent browsable state (read-only data) following MCP's philosophy.
 
+Every resource URI is explicitly targeted by IDB file name.
+
 **Core IDB State:**
-- `ida://idb/metadata` - IDB file info (path, arch, base, size, hashes)
-- `ida://idb/segments` - Memory segments with permissions
-- `ida://idb/entrypoints` - Entry points (main, TLS callbacks, etc.)
+- `ida://{idb}/idb/metadata` - IDB file info (path, arch, base, size, hashes)
+- `ida://{idb}/idb/segments` - Memory segments with permissions
+- `ida://{idb}/idb/entrypoints` - Entry points (main, TLS callbacks, etc.)
 
 **UI State:**
-- `ida://cursor` - Current cursor position and function
-- `ida://selection` - Current selection range
+- `ida://{idb}/cursor` - Current cursor position and function
+- `ida://{idb}/selection` - Current selection range
 
 **Type Information:**
-- `ida://types` - All local types
-- `ida://structs` - All structures/unions
-- `ida://struct/{name}` - Structure definition with fields
+- `ida://{idb}/types` - All local types
+- `ida://{idb}/structs` - All structures/unions
+- `ida://{idb}/struct/{name}` - Structure definition with fields
 
 **Lookups:**
-- `ida://import/{name}` - Import details by name
-- `ida://export/{name}` - Export details by name
-- `ida://xrefs/from/{addr}` - Cross-references from address
+- `ida://{idb}/import/{name}` - Import details by name
+- `ida://{idb}/export/{name}` - Export details by name
+- `ida://{idb}/xrefs/from/{addr}` - Cross-references from address
 
 ## Core Functions
 

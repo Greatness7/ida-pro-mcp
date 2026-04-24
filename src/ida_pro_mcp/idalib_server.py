@@ -3,6 +3,7 @@ import json
 import logging
 import signal
 import sys
+import time
 from pathlib import Path
 from typing import Annotated, Any, Optional, TypedDict
 
@@ -17,17 +18,17 @@ from ida_pro_mcp.ida_mcp.api_core import (
     server_health,
     server_warmup,
 )
+from ida_pro_mcp.database_registry import UnknownIdbError
 from ida_pro_mcp.ida_mcp.profile import apply_profile, load_profile
-from ida_pro_mcp.ida_mcp.rpc import get_current_transport_session_id, tool
+from ida_pro_mcp.ida_mcp.rpc import tool
+from ida_pro_mcp.ida_mcp.tool_classification import is_database_bound_tool
 from ida_pro_mcp.idalib_session_manager import get_session_manager
-
-class IdalibContextFields(TypedDict):
-    context_id: str
-    transport_context_id: str | None
-    isolated_contexts: bool
+from ida_pro_mcp.resource_uri import extract_idb_from_resource_uri
 
 
 class IdalibSessionInfo(TypedDict):
+    idb: str
+    idb_path: str
     session_id: str
     input_path: str
     filename: str
@@ -35,10 +36,12 @@ class IdalibSessionInfo(TypedDict):
     last_accessed: str
     is_analyzing: bool
     metadata: dict[str, Any]
+    is_active: bool
 
 
-class IdalibOpenResult(IdalibContextFields, total=False):
+class IdalibOpenResult(TypedDict, total=False):
     success: bool
+    idb: str
     session: IdalibSessionInfo
     message: str
     error: str
@@ -46,55 +49,32 @@ class IdalibOpenResult(IdalibContextFields, total=False):
 
 class IdalibCloseResult(TypedDict, total=False):
     success: bool
+    idb: str
     message: str
     error: str
 
 
-class IdalibSwitchResult(IdalibContextFields, total=False):
-    success: bool
-    session: IdalibSessionInfo
-    message: str
-    error: str
-
-
-class IdalibUnbindResult(IdalibContextFields, total=False):
-    success: bool
-    message: str
-    error: str
-
-
-class IdalibListResult(IdalibContextFields, total=False):
+class IdalibListResult(TypedDict, total=False):
     sessions: list[IdalibSessionInfo]
     count: int
-    current_context_session_id: str | None
     error: str
 
 
-class IdalibCurrentResult(IdalibContextFields, total=False):
-    session_id: str
-    input_path: str
-    filename: str
-    created_at: str
-    last_accessed: str
-    is_analyzing: bool
-    metadata: dict[str, Any]
-    error: str
-
-
-class IdalibSaveResult(IdalibContextFields, total=False):
+class IdalibSaveResult(TypedDict, total=False):
     ok: bool
+    idb: str
     path: str
     error: str | None
 
 
-class IdalibHealthResult(IdalibContextFields, total=False):
+class IdalibHealthResult(TypedDict, total=False):
     ready: bool
     session: IdalibSessionInfo | None
     health: ServerHealthResult | None
     error: str | None
 
 
-class IdalibWarmupResult(IdalibContextFields, total=False):
+class IdalibWarmupResult(TypedDict, total=False):
     ready: bool
     session: IdalibSessionInfo | None
     warmup: ServerWarmupResult | None
@@ -103,93 +83,99 @@ class IdalibWarmupResult(IdalibContextFields, total=False):
 
 logger = logging.getLogger(__name__)
 
-STDIO_DEFAULT_CONTEXT_ID = "stdio:default"
-SHARED_FALLBACK_CONTEXT_ID = "shared:fallback"
 IDALIB_MANAGEMENT_TOOLS = {
     "idalib_open",
     "idalib_close",
-    "idalib_switch",
-    "idalib_unbind",
     "idalib_list",
-    "idalib_current",
     "idalib_save",
     "idalib_health",
     "idalib_warmup",
 }
 
-_ISOLATED_CONTEXTS_ENABLED = False
 
-
-def _resolve_effective_context_id() -> str:
-    """Resolve the context key used for this request.
-
-    - Default mode: always use the shared fallback context.
-    - Isolated mode: require per-transport context.
-    """
-    transport_context_id = get_current_transport_session_id()
-    if _ISOLATED_CONTEXTS_ENABLED:
-        if transport_context_id is None:
-            raise RuntimeError(
-                "No MCP transport context is active for this request. "
-                "Use MCP initialize and send Mcp-Session-Id on /mcp requests."
-            )
-        return transport_context_id
-    return SHARED_FALLBACK_CONTEXT_ID
-
-
-def _context_response_fields(context_id: str) -> IdalibContextFields:
+def _tool_error_response(payload: dict[str, Any]) -> dict:
     return {
-        "context_id": context_id,
-        "transport_context_id": get_current_transport_session_id(),
-        "isolated_contexts": _ISOLATED_CONTEXTS_ENABLED,
+        "content": [{"type": "text", "text": json.dumps(payload)}],
+        "isError": True,
     }
 
 
-def _install_context_activation_hooks() -> None:
-    if getattr(MCP_SERVER, "_idalib_context_hooks_installed", False):
+def _resource_error_response(uri: str, payload: dict[str, Any]) -> dict:
+    return {
+        "contents": [
+            {
+                "uri": uri,
+                "mimeType": "application/json",
+                "text": json.dumps(payload),
+            }
+        ],
+        "isError": True,
+    }
+
+
+def _acquire_request_lock(manager) -> None:
+    wait_started = time.perf_counter()
+    manager._request_lock.acquire()
+    manager._request_lock_wait_ms_total += (time.perf_counter() - wait_started) * 1000.0
+
+
+def _install_database_dispatch() -> None:
+    if getattr(MCP_SERVER, "_idalib_database_hooks_installed", False):
         return
 
     original_tools_call = MCP_SERVER.registry.methods["tools/call"]
-
-    def tools_call_with_context(
-        name: str, arguments: Optional[dict] = None, _meta: Optional[dict] = None
-    ) -> dict:
-        if name not in IDALIB_MANAGEMENT_TOOLS:
-            try:
-                manager = get_session_manager()
-                context_id = _resolve_effective_context_id()
-                manager.activate_context(context_id)
-            except Exception as e:
-                return {
-                    "content": [{"type": "text", "text": str(e)}],
-                    "isError": True,
-                }
-        return original_tools_call(name, arguments, _meta)
-
-    MCP_SERVER.registry.methods["tools/call"] = tools_call_with_context
-
     original_resources_read = MCP_SERVER.registry.methods["resources/read"]
 
-    def resources_read_with_context(uri: str, _meta: Optional[dict] = None) -> dict:
-        try:
-            manager = get_session_manager()
-            context_id = _resolve_effective_context_id()
-            manager.activate_context(context_id)
-        except Exception as e:
-            return {
-                "contents": [
-                    {
-                        "uri": uri,
-                        "mimeType": "application/json",
-                        "text": json.dumps({"error": str(e)}, indent=2),
-                    }
-                ],
-                "isError": True,
-            }
-        return original_resources_read(uri, _meta)
+    def tools_call_with_database(
+        name: str, arguments: Optional[dict] = None, _meta: Optional[dict] = None
+    ) -> dict:
+        tool_fn = MCP_SERVER.tools.methods.get(name)
+        if tool_fn is None or not is_database_bound_tool(tool_fn, name):
+            return original_tools_call(name, arguments, _meta)
 
-    MCP_SERVER.registry.methods["resources/read"] = resources_read_with_context
-    setattr(MCP_SERVER, "_idalib_context_hooks_installed", True)
+        args = dict(arguments or {})
+        idb = args.pop("idb", None)
+        if idb is None:
+            return _tool_error_response({"error": "missing_idb"})
+
+        manager = get_session_manager()
+        _acquire_request_lock(manager)
+        try:
+            manager.activate_idb(idb)
+            return original_tools_call(name, args, _meta)
+        except UnknownIdbError as exc:
+            return _tool_error_response(exc.to_error_payload())
+        finally:
+            manager._request_lock.release()
+
+    def resources_read_with_database(uri: str, _meta: Optional[dict] = None) -> dict:
+        idb = extract_idb_from_resource_uri(uri)
+        if idb is None:
+            return _resource_error_response(uri, {"error": "missing_idb"})
+
+        manager = get_session_manager()
+        _acquire_request_lock(manager)
+        try:
+            manager.activate_idb(idb)
+            return original_resources_read(uri, _meta)
+        except UnknownIdbError as exc:
+            return _resource_error_response(uri, exc.to_error_payload())
+        finally:
+            manager._request_lock.release()
+
+    MCP_SERVER.registry.methods["tools/call"] = tools_call_with_database
+    MCP_SERVER.registry.methods["resources/read"] = resources_read_with_database
+    setattr(MCP_SERVER, "_idalib_database_hooks_installed", True)
+
+
+def _with_database_lock(idb: str, callback):
+    manager = get_session_manager()
+    _acquire_request_lock(manager)
+    try:
+        session = manager.activate_idb(idb)
+        return session, callback(session)
+    finally:
+        manager._request_lock.release()
 
 
 @tool
@@ -197,275 +183,169 @@ def idalib_open(
     input_path: Annotated[str, "Path to the binary file to analyze"],
     run_auto_analysis: Annotated[bool, "Run automatic analysis on the binary"] = True,
     session_id: Annotated[
-        Optional[str], "Custom session ID (auto-generated if not provided)"
+        Optional[str], "Custom internal session ID (auto-generated if not provided)"
     ] = None,
 ) -> IdalibOpenResult:
-    """Open a binary and bind it to the active idalib context policy."""
+    """Open a binary and return its IDB selector."""
 
     try:
         manager = get_session_manager()
-        context_id = _resolve_effective_context_id()
-        opened_session_id = manager.open_binary(
-            Path(input_path), run_auto_analysis=run_auto_analysis, session_id=session_id
+        idb = manager.open_database(
+            Path(input_path),
+            run_auto_analysis=run_auto_analysis,
+            session_id=session_id,
         )
-        session = manager.bind_context(context_id, opened_session_id, activate=True)
+        session = manager.resolve_idb(idb)
         return {
             "success": True,
-            **_context_response_fields(context_id),
+            "idb": idb,
             "session": session.to_dict(),
-            "message": (
-                f"Binary opened and bound to context: {session.input_path.name} "
-                f"({opened_session_id})"
-            ),
+            "message": f"Binary opened: {session.idb}",
         }
-    except (FileNotFoundError, RuntimeError, ValueError) as e:
-        return {"error": str(e)}
-    except Exception as e:
-        return {"error": f"Unexpected error: {e}"}
+    except (FileNotFoundError, RuntimeError, ValueError) as exc:
+        return {"success": False, "error": str(exc)}
+    except Exception as exc:
+        return {"success": False, "error": f"Unexpected error: {exc}"}
 
 
 @tool
 def idalib_close(
-    session_id: Annotated[str, "Session ID to close"]
+    idb: Annotated[str, "IDB file name to close"],
 ) -> IdalibCloseResult:
-    """Close an IDA session and remove all context bindings targeting it."""
+    """Close a database by IDB file name."""
 
     try:
         manager = get_session_manager()
-        if manager.close_session(session_id):
-            return {"success": True, "message": f"Session closed: {session_id}"}
-        return {"success": False, "error": f"Session not found: {session_id}"}
-    except Exception as e:
-        return {"error": f"Failed to close session: {e}"}
-
-
-@tool
-def idalib_switch(
-    session_id: Annotated[str, "Session ID to bind to active context"],
-) -> IdalibSwitchResult:
-    """Bind the active idalib context to a session and activate it."""
-
-    try:
-        manager = get_session_manager()
-        context_id = _resolve_effective_context_id()
-        session = manager.bind_context(context_id, session_id, activate=True)
-        return {
-            "success": True,
-            **_context_response_fields(context_id),
-            "session": session.to_dict(),
-            "message": (
-                f"Bound context to session: {session_id} ({session.input_path.name})"
-            ),
-        }
-    except ValueError as e:
-        return {"error": str(e)}
-    except RuntimeError as e:
-        return {"error": f"Failed to switch session: {e}"}
-    except Exception as e:
-        return {"error": f"Unexpected error: {e}"}
-
-
-@tool
-def idalib_unbind() -> IdalibUnbindResult:
-    """Unbind the active idalib context from any session."""
-
-    try:
-        manager = get_session_manager()
-        context_id = _resolve_effective_context_id()
-        if manager.unbind_context(context_id):
+        if manager.close_idb(idb):
             return {
                 "success": True,
-                **_context_response_fields(context_id),
-                "message": "Context unbound successfully.",
+                "idb": idb,
+                "message": f"Database closed: {idb}",
             }
         return {
             "success": False,
-            **_context_response_fields(context_id),
-            "error": "No bound session for this context.",
+            "idb": idb,
+            "error": f"Database not found: {idb}",
         }
-    except Exception as e:
-        return {"error": f"Failed to unbind context: {e}"}
+    except UnknownIdbError as exc:
+        return {"success": False, "idb": idb, "error": str(exc)}
+    except Exception as exc:
+        return {"success": False, "idb": idb, "error": str(exc)}
 
 
 @tool
 def idalib_list() -> IdalibListResult:
-    """List sessions with context-binding and active-database metadata."""
+    """List all open idalib databases and their opaque identifiers."""
 
     try:
         manager = get_session_manager()
-        context_id = _resolve_effective_context_id()
-        sessions = manager.list_sessions(context_id=context_id)
-        current_context_session_id = manager.get_context_session_id(context_id)
-        return {
-            "sessions": sessions,
-            "count": len(sessions),
-            **_context_response_fields(context_id),
-            "current_context_session_id": current_context_session_id,
-        }
-    except Exception as e:
-        return {"error": f"Failed to list sessions: {e}"}
-
-
-@tool
-def idalib_current() -> IdalibCurrentResult:
-    """Return the session bound to the active idalib context policy."""
-
-    try:
-        manager = get_session_manager()
-        context_id = _resolve_effective_context_id()
-        session = manager.get_context_session(context_id)
-        if session is None:
-            return {
-                "error": (
-                    "No session bound for this context. "
-                    "Use idalib_open(...) or idalib_switch(session_id) first."
-                ),
-                **_context_response_fields(context_id),
-            }
-
-        manager.activate_context(context_id)
-        session = manager.get_context_session(context_id)
-        if session is None:
-            return {
-                "error": "Context binding became invalid. Bind to a valid session again.",
-                **_context_response_fields(context_id),
-            }
-
-        return {**session.to_dict(), **_context_response_fields(context_id)}
-    except Exception as e:
-        return {"error": f"Failed to get current session: {e}"}
+        sessions = manager.list_sessions()
+        return {"sessions": sessions, "count": len(sessions)}
+    except Exception as exc:
+        return {"error": f"Failed to list sessions: {exc}"}
 
 
 @tool
 def idalib_save(
+    idb: Annotated[str, "IDB file name to save"],
     path: Annotated[str, "Optional destination path (default: current IDB path)"] = "",
-    session_id: Annotated[
-        Optional[str], "Optional session to activate before saving"
-    ] = None,
 ) -> IdalibSaveResult:
-    """Save the active (or requested) IDA session database to disk."""
+    """Save a database selected by IDB file name."""
 
     try:
-        manager = get_session_manager()
-        context_id = _resolve_effective_context_id()
 
-        if session_id:
-            manager.bind_context(context_id, session_id, activate=True)
-        else:
-            manager.activate_context(context_id)
+        def do_save(_session):
+            save_path = path.strip() if path else ""
+            if not save_path:
+                save_path = ida_loader.get_path(ida_loader.PATH_TYPE_IDB)
+            if not save_path:
+                return {"ok": False, "path": "", "error": "Could not resolve IDB path"}
 
-        save_path = path.strip() if path else ""
-        if not save_path:
-            save_path = ida_loader.get_path(ida_loader.PATH_TYPE_IDB)
-        if not save_path:
+            ok = bool(ida_loader.save_database(save_path, 0))
             return {
-                "ok": False,
-                **_context_response_fields(context_id),
-                "error": "Could not resolve IDB path",
+                "ok": ok,
+                "path": save_path,
+                "error": None if ok else "save_database returned false",
             }
 
-        ok = bool(ida_loader.save_database(save_path, 0))
-        return {
-            "ok": ok,
-            "path": save_path,
-            **_context_response_fields(context_id),
-            "error": None if ok else "save_database returned false",
-        }
-    except Exception as e:
-        return {"ok": False, "error": str(e)}
+        _session, result = _with_database_lock(idb, do_save)
+        return {"idb": idb, **result}
+    except UnknownIdbError as exc:
+        return {"ok": False, "idb": idb, "path": "", "error": str(exc)}
+    except Exception as exc:
+        return {"ok": False, "idb": idb, "path": "", "error": str(exc)}
 
 
 @tool
 def idalib_health(
-    session_id: Annotated[
-        Optional[str], "Optional session to bind/activate before probing health"
-    ] = None,
+    idb: Annotated[Optional[str], "Optional IDB file name to probe"] = None,
 ) -> IdalibHealthResult:
-    """Health/ready probe for idalib context + core server status."""
+    """Return readiness information for idalib, optionally scoped to one database."""
+
     try:
         manager = get_session_manager()
-        context_id = _resolve_effective_context_id()
-
-        if session_id:
-            session = manager.bind_context(context_id, session_id, activate=True)
-        else:
-            session = manager.get_context_session(context_id)
-            if session is None:
+        target_idb = idb
+        if target_idb is None:
+            sessions = manager.list_sessions()
+            if len(sessions) == 1:
+                target_idb = sessions[0]["idb"]
+            else:
                 return {
-                    "ready": False,
-                    **_context_response_fields(context_id),
+                    "ready": bool(sessions),
                     "session": None,
                     "health": None,
-                    "error": (
-                        "No session bound for this context. "
-                        "Use idalib_open(...) or idalib_switch(session_id) first."
-                    ),
+                    "error": None if sessions else "No open databases",
                 }
-            manager.activate_context(context_id)
-            session = manager.get_context_session(context_id)
 
-        health = server_health()
+        def do_health(_session):
+            return server_health()
+
+        session, health = _with_database_lock(target_idb, do_health)
         return {
             "ready": bool(
                 isinstance(health, dict)
                 and health.get("status", "ok") == "ok"
                 and not health.get("error")
             ),
-            **_context_response_fields(context_id),
-            "session": session.to_dict() if session is not None else None,
+            "session": session.to_dict(),
             "health": health,
             "error": None,
         }
-    except Exception as e:
-        return {"ready": False, "error": str(e)}
+    except UnknownIdbError as exc:
+        return {"ready": False, "session": None, "health": None, "error": str(exc)}
+    except Exception as exc:
+        return {"ready": False, "session": None, "health": None, "error": str(exc)}
 
 
 @tool
 def idalib_warmup(
-    session_id: Annotated[
-        Optional[str], "Optional session to bind/activate before warmup"
-    ] = None,
+    idb: Annotated[str, "IDB file name to warm up"],
     wait_auto_analysis: Annotated[bool, "Wait for auto analysis queue"] = True,
     build_caches: Annotated[bool, "Build core caches"] = True,
     init_hexrays: Annotated[bool, "Initialize Hex-Rays plugin"] = True,
 ) -> IdalibWarmupResult:
-    """Warm up idalib context and core subsystems."""
+    """Warm up one database selected by IDB file name."""
+
     try:
-        manager = get_session_manager()
-        context_id = _resolve_effective_context_id()
 
-        if session_id:
-            session = manager.bind_context(context_id, session_id, activate=True)
-        else:
-            session = manager.get_context_session(context_id)
-            if session is None:
-                return {
-                    "ready": False,
-                    **_context_response_fields(context_id),
-                    "session": None,
-                    "warmup": None,
-                    "error": (
-                        "No session bound for this context. "
-                        "Use idalib_open(...) or idalib_switch(session_id) first."
-                    ),
-                }
-            manager.activate_context(context_id)
-            session = manager.get_context_session(context_id)
+        def do_warmup(_session):
+            return server_warmup(
+                wait_auto_analysis=wait_auto_analysis,
+                build_caches=build_caches,
+                init_hexrays=init_hexrays,
+            )
 
-        warmup = server_warmup(
-            wait_auto_analysis=wait_auto_analysis,
-            build_caches=build_caches,
-            init_hexrays=init_hexrays,
-        )
+        session, warmup = _with_database_lock(idb, do_warmup)
         return {
             "ready": bool(warmup.get("ok")),
-            **_context_response_fields(context_id),
-            "session": session.to_dict() if session is not None else None,
+            "session": session.to_dict(),
             "warmup": warmup,
             "error": None,
         }
-    except Exception as e:
-        return {"ready": False, "error": str(e)}
+    except UnknownIdbError as exc:
+        return {"ready": False, "session": None, "warmup": None, "error": str(exc)}
+    except Exception as exc:
+        return {"ready": False, "session": None, "warmup": None, "error": str(exc)}
 
 
 def main():
@@ -481,14 +361,6 @@ def main():
     )
     parser.add_argument(
         "--port", type=int, default=8745, help="Port to listen on, default: 8745"
-    )
-    parser.add_argument(
-        "--isolated-contexts",
-        action="store_true",
-        help=(
-            "Enable strict many-to-many context isolation. "
-            "Default mode uses shared fallback context."
-        ),
     )
     parser.add_argument(
         "--unsafe", action="store_true", help="Enable unsafe functions (DANGEROUS)"
@@ -522,12 +394,6 @@ def main():
     logging.basicConfig(level=log_level)
     logging.getLogger().setLevel(log_level)
 
-    global _ISOLATED_CONTEXTS_ENABLED
-    _ISOLATED_CONTEXTS_ENABLED = args.isolated_contexts
-
-    mode = "isolated-contexts" if _ISOLATED_CONTEXTS_ENABLED else "shared-fallback"
-    logger.info("idalib session mode: %s", mode)
-
     session_manager = get_session_manager()
 
     if args.input_path is not None:
@@ -535,22 +401,11 @@ def main():
             raise FileNotFoundError(f"Input file not found: {args.input_path}")
 
         logger.info("opening initial database: %s", args.input_path)
-        session_id = session_manager.open_binary(
-            args.input_path, run_auto_analysis=True
+        idb = session_manager.open_database(
+            args.input_path,
+            run_auto_analysis=True,
         )
-        logger.info("Initial session created: %s", session_id)
-
-        startup_context_id = (
-            STDIO_DEFAULT_CONTEXT_ID
-            if _ISOLATED_CONTEXTS_ENABLED
-            else SHARED_FALLBACK_CONTEXT_ID
-        )
-        session_manager.bind_context(startup_context_id, session_id, activate=True)
-        logger.info(
-            "Bound startup session %s to context %s",
-            session_id,
-            startup_context_id,
-        )
+        logger.info("Initial database created: %s", idb)
     else:
         logger.info(
             "No initial binary specified. Use idalib_open() to load binaries dynamically."
@@ -566,10 +421,6 @@ def main():
     signal.signal(signal.SIGINT, cleanup_and_exit)
     signal.signal(signal.SIGTERM, cleanup_and_exit)
 
-    # In isolated mode we require Streamable HTTP session semantics.
-    MCP_SERVER.require_streamable_http_session = _ISOLATED_CONTEXTS_ENABLED
-
-    # Gate unsafe tools: remove them from the registry unless --unsafe is set.
     if not args.unsafe:
         for name in MCP_UNSAFE:
             MCP_SERVER.tools.methods.pop(name, None)
@@ -579,8 +430,8 @@ def main():
     if args.profile is not None:
         try:
             whitelist = load_profile(args.profile)
-        except (OSError, UnicodeDecodeError) as e:
-            raise SystemExit(f"Failed to read profile '{args.profile}': {e}")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise SystemExit(f"Failed to read profile '{args.profile}': {exc}")
         kept, unknown = apply_profile(
             MCP_SERVER.tools.methods,
             whitelist,
@@ -596,11 +447,8 @@ def main():
             len(IDALIB_MANAGEMENT_TOOLS),
         )
 
-    _install_context_activation_hooks()
+    _install_database_dispatch()
 
-    # NOTE: npx -y @modelcontextprotocol/inspector for debugging
-    # TODO: with background=True the main thread does not fake any
-    # work from @idasync, so we deadlock.
     MCP_SERVER.serve(host=args.host, port=args.port, background=False)
 
 

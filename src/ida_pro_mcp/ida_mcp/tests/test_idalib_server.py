@@ -19,29 +19,29 @@ except ImportError:
 @test()
 def test_idalib_health_treats_successful_server_health_as_ready():
     """idalib_health should report ready when server_health returns a healthy payload."""
-    original_get_session_manager = idalib_server.get_session_manager
-    original_resolve_context = idalib_server._resolve_effective_context_id
-    original_context_fields = idalib_server._context_response_fields
+    original_with_database_lock = idalib_server._with_database_lock
     original_server_health = idalib_server.server_health
 
     class _FakeSession:
         def to_dict(self):
-            return {"session_id": "sess-1", "input_path": "dummy.bin"}
+            return {
+                "idb": "dummy.i64",
+                "idb_path": "C:/ida/dummy.i64",
+                "session_id": "sess-1",
+                "input_path": "dummy.bin",
+                "filename": "dummy.bin",
+                "created_at": "now",
+                "last_accessed": "now",
+                "is_analyzing": False,
+                "metadata": {},
+                "is_active": True,
+            }
 
-    class _FakeManager:
-        def get_context_session(self, context_id):
-            return _FakeSession()
+    def fake_with_database_lock(idb, callback):
+        session = _FakeSession()
+        return session, callback(session)
 
-        def activate_context(self, context_id):
-            self.activated = context_id
-
-    idalib_server.get_session_manager = lambda: _FakeManager()
-    idalib_server._resolve_effective_context_id = lambda: "ctx-1"
-    idalib_server._context_response_fields = lambda context_id: {
-        "context_id": context_id,
-        "transport_context_id": None,
-        "isolated_contexts": False,
-    }
+    idalib_server._with_database_lock = fake_with_database_lock
     idalib_server.server_health = lambda: {
         "uptime_sec": 1.0,
         "module": "dummy.bin",
@@ -50,12 +50,21 @@ def test_idalib_health_treats_successful_server_health_as_ready():
         "hexrays_ready": False,
     }
     try:
-        result = idalib_server.idalib_health()
+        result = idalib_server.idalib_health("dummy.i64")
         assert result["error"] is None
         assert result["health"]["module"] == "dummy.bin"
         assert result["ready"] is True
     finally:
-        idalib_server.get_session_manager = original_get_session_manager
-        idalib_server._resolve_effective_context_id = original_resolve_context
-        idalib_server._context_response_fields = original_context_fields
+        idalib_server._with_database_lock = original_with_database_lock
         idalib_server.server_health = original_server_health
+
+
+@test()
+def test_idalib_tools_call_wrapper_requires_idb_for_database_bound_tools():
+    """The idalib tools/call wrapper should reject DB-bound calls without idb."""
+    result = idalib_server.MCP_SERVER.registry.methods["tools/call"](
+        "decompile",
+        {"addr": "0x1000"},
+    )
+    assert result.get("isError") is True
+    assert "missing_idb" in result["content"][0]["text"]

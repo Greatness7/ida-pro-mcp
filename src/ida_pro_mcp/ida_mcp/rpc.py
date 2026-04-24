@@ -2,6 +2,7 @@ import json
 import os
 from typing import Any, Optional
 from .zeromcp import McpRpcRegistry, McpServer, McpToolError, McpHttpRequestHandler
+from .tool_classification import is_database_bound_tool, mark_database_bound
 
 MCP_UNSAFE: set[str] = set()
 MCP_EXTENSIONS: dict[str, set[str]] = {}  # group -> set of function names
@@ -110,13 +111,16 @@ def _install_tools_call_patch() -> None:
         preview = _truncate_value(structured)
         download_meta = _build_download_meta(output_id, len(serialized))
 
-        content = [{
-            "type": "text",
-            "text": json.dumps(preview, separators=(",", ":")),
-        }, {
-            "type": "text",
-            "text": download_meta["download_hint"],
-        }]
+        content = [
+            {
+                "type": "text",
+                "text": json.dumps(preview, separators=(",", ":")),
+            },
+            {
+                "type": "text",
+                "text": download_meta["download_hint"],
+            },
+        ]
 
         return {
             "structuredContent": preview,
@@ -138,7 +142,10 @@ _install_tools_call_patch()
 
 
 def tool(func):
-    return MCP_SERVER.tool(func)
+    registered = MCP_SERVER.tool(func)
+    if is_database_bound_tool(registered):
+        mark_database_bound(registered)
+    return registered
 
 
 def resource(uri):

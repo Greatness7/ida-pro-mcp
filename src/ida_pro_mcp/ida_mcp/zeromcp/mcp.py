@@ -17,6 +17,11 @@ from types import UnionType
 from urllib.parse import urlparse, parse_qs
 from io import BufferedIOBase
 
+try:
+    from ..tool_classification import IDB_SCHEMA, is_database_bound_tool
+except ImportError:
+    from tool_classification import IDB_SCHEMA, is_database_bound_tool
+
 from .jsonrpc import JsonRpcRegistry, JsonRpcError, JsonRpcException, get_current_request_id, register_pending_request, unregister_pending_request, cancel_request
 
 class McpToolError(Exception):
@@ -965,6 +970,10 @@ class McpServer:
             param = sig.parameters.get(param_name)
             if not param or param.default is inspect.Parameter.empty:
                 required.append(param_name)
+
+        if is_database_bound_tool(func, func_name):
+            properties = {"idb": dict(IDB_SCHEMA), **properties}
+            required = ["idb", *required]
 
         schema: dict[str, Any] = {
             "name": func_name,

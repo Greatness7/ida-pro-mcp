@@ -1,10 +1,23 @@
 """Tests for high-signal MCP tool metadata."""
 
 import ast
+import os
 import re
+import sys
 from pathlib import Path
 
 from ..framework import test
+from ..rpc import MCP_SERVER
+
+try:
+    from ida_pro_mcp import idalib_server  # noqa: F401
+except ImportError:
+    _parent = os.path.join(os.path.dirname(__file__), "..", "..")
+    sys.path.insert(0, _parent)
+    try:
+        import idalib_server  # type: ignore  # noqa: F401
+    finally:
+        sys.path.remove(_parent)
 
 
 # Tool docstrings are model-facing MCP descriptions in this repository; see
@@ -53,7 +66,9 @@ def _iter_annotated_descriptions(node: ast.FunctionDef):
             continue
         if isinstance(ann.slice, ast.Tuple) and len(ann.slice.elts) >= 2:
             maybe_desc = ann.slice.elts[1]
-            if isinstance(maybe_desc, ast.Constant) and isinstance(maybe_desc.value, str):
+            if isinstance(maybe_desc, ast.Constant) and isinstance(
+                maybe_desc.value, str
+            ):
                 yield arg.arg, maybe_desc.value
 
 
@@ -64,7 +79,9 @@ def test_tool_docstrings_present_and_high_signal():
     for path, node in _iter_tool_functions():
         doc = ast.get_docstring(node) or ""
         if not doc.strip():
-            failures.append(f"{path.name}:{node.lineno} {node.name} has empty docstring")
+            failures.append(
+                f"{path.name}:{node.lineno} {node.name} has empty docstring"
+            )
             continue
         words = _word_count(doc)
         if words > MAX_DOCSTRING_WORDS:
@@ -306,5 +323,46 @@ def test_tool_param_typed_dicts_have_required_core():
                 f"emits `required: []` in the schema; either add a required "
                 f"field or allow-list it as a pure-filter wrapper"
             )
+
+    assert not failures, "\n".join(failures)
+
+
+@test()
+def test_database_bound_tools_require_idb_in_schema():
+    """Database-bound tools should advertise idb as a required input."""
+    failures: list[str] = []
+    for name, func in MCP_SERVER.tools.methods.items():
+        if not getattr(func, "__ida_database_bound__", False):
+            continue
+        schema = MCP_SERVER._generate_tool_schema(name, func)
+        input_schema = schema["inputSchema"]
+        if "idb" not in input_schema.get("properties", {}):
+            failures.append(f"{name} missing idb property")
+            continue
+        if "idb" not in input_schema.get("required", []):
+            failures.append(f"{name} missing required idb")
+
+    assert not failures, "\n".join(failures)
+
+
+@test()
+def test_management_tools_do_not_require_idb_in_schema():
+    """Discovery and management tools should not advertise required idb."""
+    failures: list[str] = []
+    management_tools = {
+        "list_instances",
+        "open_file",
+        "idalib_open",
+        "idalib_list",
+        "idalib_health",
+    }
+    for name in management_tools:
+        func = MCP_SERVER.tools.methods.get(name)
+        if func is None:
+            failures.append(f"{name} not registered")
+            continue
+        schema = MCP_SERVER._generate_tool_schema(name, func)
+        if "idb" in schema["inputSchema"].get("required", []):
+            failures.append(f"{name} should not require idb")
 
     assert not failures, "\n".join(failures)

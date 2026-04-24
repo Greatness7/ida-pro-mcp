@@ -117,8 +117,9 @@ class IdaMcpHttpRequestHandler(McpHttpRequestHandler):
                 return
             self._handle_config_post()
         else:
-            # Mark proxied requests so _redirecting_dispatch won't re-proxy (loop prevention)
+            # Mark proxied requests before forwarding to the plugin-side dispatcher.
             from .api_discovery import PROXY_HEADER, set_request_proxied
+
             set_request_proxied(self.headers.get(PROXY_HEADER) == "1")
             try:
                 super().do_POST()

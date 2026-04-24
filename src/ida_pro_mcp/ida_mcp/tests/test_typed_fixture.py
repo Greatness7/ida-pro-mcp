@@ -40,6 +40,7 @@ G_MESSAGE = "0x1000c00"
 CALL_USE_WRAPPER = "0x1013f1b"
 IMMEDIATE_1234 = "0x1013e44"
 TYPED_FIXTURE_LOCAL_NAME = "rhs_handle"
+RESOURCE_IDB = "typed_fixture.i64"
 
 
 def _plain_hex_bytes(text: str) -> str:
@@ -156,7 +157,7 @@ def test_typed_fixture_struct_types_and_resources():
     assert members["x"].endswith("(11)")
     assert members["y"].endswith("(22)")
 
-    wrapper = struct_name_resource("Wrapper")
+    wrapper = struct_name_resource(RESOURCE_IDB, "Wrapper")
     assert "error" not in wrapper
     assert len(wrapper["members"]) == 2
 
@@ -168,7 +169,12 @@ def test_typed_fixture_struct_types_and_resources():
 def test_typed_fixture_set_type_local_and_stack_paths():
     """typed fixture hits set_type() local and stack branches on deterministic variables."""
     local = set_type(
-        {"addr": USE_WRAPPER, "kind": "local", "variable": TYPED_FIXTURE_LOCAL_NAME, "ty": "int"}
+        {
+            "addr": USE_WRAPPER,
+            "kind": "local",
+            "variable": TYPED_FIXTURE_LOCAL_NAME,
+            "ty": "int",
+        }
     )[0]
     assert (
         "error" not in local
@@ -176,7 +182,12 @@ def test_typed_fixture_set_type_local_and_stack_paths():
     )
 
     stack = set_type(
-        {"addr": USE_WRAPPER, "kind": "stack", "name": TYPED_FIXTURE_LOCAL_NAME, "ty": "int"}
+        {
+            "addr": USE_WRAPPER,
+            "kind": "stack",
+            "name": TYPED_FIXTURE_LOCAL_NAME,
+            "ty": "int",
+        }
     )[0]
     assert "error" not in stack
 
@@ -188,7 +199,11 @@ def test_typed_fixture_rename_local_and_stack_paths():
         local = rename(
             {
                 "local": [
-                    {"func_addr": USE_WRAPPER, "old": TYPED_FIXTURE_LOCAL_NAME, "new": "rhs_value"}
+                    {
+                        "func_addr": USE_WRAPPER,
+                        "old": TYPED_FIXTURE_LOCAL_NAME,
+                        "new": "rhs_value",
+                    }
                 ]
             }
         )
@@ -199,7 +214,11 @@ def test_typed_fixture_rename_local_and_stack_paths():
         stack = rename(
             {
                 "stack": [
-                    {"func_addr": USE_WRAPPER, "old": TYPED_FIXTURE_LOCAL_NAME, "new": "rhs_stack"}
+                    {
+                        "func_addr": USE_WRAPPER,
+                        "old": TYPED_FIXTURE_LOCAL_NAME,
+                        "new": "rhs_stack",
+                    }
                 ]
             }
         )
@@ -211,14 +230,22 @@ def test_typed_fixture_rename_local_and_stack_paths():
         rename(
             {
                 "local": [
-                    {"func_addr": USE_WRAPPER, "old": "rhs_value", "new": TYPED_FIXTURE_LOCAL_NAME}
+                    {
+                        "func_addr": USE_WRAPPER,
+                        "old": "rhs_value",
+                        "new": TYPED_FIXTURE_LOCAL_NAME,
+                    }
                 ]
             }
         )
         rename(
             {
                 "stack": [
-                    {"func_addr": USE_WRAPPER, "old": "rhs_stack", "new": TYPED_FIXTURE_LOCAL_NAME}
+                    {
+                        "func_addr": USE_WRAPPER,
+                        "old": "rhs_stack",
+                        "new": TYPED_FIXTURE_LOCAL_NAME,
+                    }
                 ]
             }
         )
@@ -236,13 +263,13 @@ def test_typed_fixture_infer_types_size_based_path():
 @test(binary="typed_fixture.elf")
 def test_typed_fixture_import_export_resource_views():
     """typed fixture import/export resource lookups resolve known symbols."""
-    exp = export_name_resource("main")
+    exp = export_name_resource(RESOURCE_IDB, "main")
     assert exp["addr"] == MAIN
 
-    imp = import_name_resource("printf")
+    imp = import_name_resource(RESOURCE_IDB, "printf")
     if imp.get("error"):
         # Some IDA builds decorate import names differently.
-        imp = import_name_resource("printf@GLIBC_2.2.5")
+        imp = import_name_resource(RESOURCE_IDB, "printf@GLIBC_2.2.5")
     if imp.get("error"):
         skip_test("printf import name decoration differs on this IDA build")
     assert "printf" in imp["name"]

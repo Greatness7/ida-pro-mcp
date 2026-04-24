@@ -13,6 +13,15 @@ import idaapi
 import idautils
 import idc
 
+try:
+    from ..database_registry import normalize_idb
+except ImportError:
+    from database_registry import normalize_idb
+try:
+    from ..resource_uri import extract_idb_from_resource_uri, idb_resource_uri
+except ImportError:
+    from .resource_uri import extract_idb_from_resource_uri, idb_resource_uri
+
 from .rpc import resource
 from .sync import idasync
 from .utils import (
@@ -31,9 +40,9 @@ from . import compat
 # ============================================================================
 
 
-@resource("ida://idb/metadata")
+@resource(idb_resource_uri("idb/metadata"))
 @idasync
-def idb_metadata_resource() -> Metadata:
+def idb_metadata_resource(idb: Annotated[str, "IDB file name"]) -> Metadata:
     """Get IDB file metadata (path, arch, base address, size, hashes)"""
     import hashlib
 
@@ -67,9 +76,9 @@ def idb_metadata_resource() -> Metadata:
     )
 
 
-@resource("ida://idb/segments")
+@resource(idb_resource_uri("idb/segments"))
 @idasync
-def idb_segments_resource() -> list[Segment]:
+def idb_segments_resource(idb: Annotated[str, "IDB file name"]) -> list[Segment]:
     """Get all memory segments with permissions"""
     segments = []
     for seg_ea in idautils.Segments():
@@ -95,9 +104,9 @@ def idb_segments_resource() -> list[Segment]:
     return segments
 
 
-@resource("ida://idb/entrypoints")
+@resource(idb_resource_uri("idb/entrypoints"))
 @idasync
-def idb_entrypoints_resource() -> list[dict]:
+def idb_entrypoints_resource(idb: Annotated[str, "IDB file name"]) -> list[dict]:
     """Get entry points (main, TLS callbacks, etc.)"""
     entrypoints = []
     entry_count = compat.get_entry_qty()
@@ -114,9 +123,9 @@ def idb_entrypoints_resource() -> list[dict]:
 # ============================================================================
 
 
-@resource("ida://cursor")
+@resource(idb_resource_uri("cursor"))
 @idasync
-def cursor_resource() -> dict:
+def cursor_resource(idb: Annotated[str, "IDB file name"]) -> dict:
     """Get current cursor position and function"""
     import ida_kernwin
 
@@ -135,9 +144,9 @@ def cursor_resource() -> dict:
     return result
 
 
-@resource("ida://selection")
+@resource(idb_resource_uri("selection"))
 @idasync
-def selection_resource() -> dict:
+def selection_resource(idb: Annotated[str, "IDB file name"]) -> dict:
     """Get current selection range (if any)"""
     import ida_kernwin
 
@@ -152,9 +161,9 @@ def selection_resource() -> dict:
 # ============================================================================
 
 
-@resource("ida://types")
+@resource(idb_resource_uri("types"))
 @idasync
-def types_resource() -> list[dict]:
+def types_resource(idb: Annotated[str, "IDB file name"]) -> list[dict]:
     """Get all local types"""
     types = []
     for ordinal in range(1, compat.get_ordinal_limit(None)):
@@ -165,9 +174,9 @@ def types_resource() -> list[dict]:
     return types
 
 
-@resource("ida://structs")
+@resource(idb_resource_uri("structs"))
 @idasync
-def structs_resource() -> list[dict]:
+def structs_resource(idb: Annotated[str, "IDB file name"]) -> list[dict]:
     """Get all structures/unions"""
     structs = []
     limit = compat.get_ordinal_limit()
@@ -188,9 +197,12 @@ def structs_resource() -> list[dict]:
     return structs
 
 
-@resource("ida://struct/{name}")
+@resource(idb_resource_uri("struct/{name}"))
 @idasync
-def struct_name_resource(name: Annotated[str, "Structure name"]) -> dict:
+def struct_name_resource(
+    idb: Annotated[str, "IDB file name"],
+    name: Annotated[str, "Structure name"],
+) -> dict:
     """Get structure definition with fields"""
     tif = ida_typeinf.tinfo_t()
     if not tif.get_named_type(None, name):
@@ -222,9 +234,12 @@ def struct_name_resource(name: Annotated[str, "Structure name"]) -> dict:
 # ============================================================================
 
 
-@resource("ida://import/{name}")
+@resource(idb_resource_uri("import/{name}"))
 @idasync
-def import_name_resource(name: Annotated[str, "Import name"]) -> dict:
+def import_name_resource(
+    idb: Annotated[str, "IDB file name"],
+    name: Annotated[str, "Import name"],
+) -> dict:
     """Get specific import details by name"""
     nimps = ida_nalt.get_import_module_qty()
     for i in range(nimps):
@@ -251,9 +266,12 @@ def import_name_resource(name: Annotated[str, "Import name"]) -> dict:
     return {"error": f"Import not found: {name}"}
 
 
-@resource("ida://export/{name}")
+@resource(idb_resource_uri("export/{name}"))
 @idasync
-def export_name_resource(name: Annotated[str, "Export name"]) -> dict:
+def export_name_resource(
+    idb: Annotated[str, "IDB file name"],
+    name: Annotated[str, "Export name"],
+) -> dict:
     """Get specific export details by name"""
     entry_count = compat.get_entry_qty()
     for i in range(entry_count):
@@ -276,9 +294,12 @@ def export_name_resource(name: Annotated[str, "Export name"]) -> dict:
 # ============================================================================
 
 
-@resource("ida://xrefs/from/{addr}")
+@resource(idb_resource_uri("xrefs/from/{addr}"))
 @idasync
-def xrefs_from_resource(addr: Annotated[str, "Source address"]) -> list[dict]:
+def xrefs_from_resource(
+    idb: Annotated[str, "IDB file name"],
+    addr: Annotated[str, "Source address"],
+) -> list[dict]:
     """Get cross-references from address"""
     ea = parse_address(addr)
     xrefs = []
